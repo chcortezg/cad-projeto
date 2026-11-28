@@ -30,3 +30,25 @@ sequencial-livejournal-dir:
 sequencial-orkut:
 	gcc -std=c11 ./src/sequencial.c -o ./outputs/sequencial
 	./outputs/sequencial ../processador-dataset/datasets/com-orkut.ungraph.csr.bin
+
+MPICC ?= mpicc
+MPI_CFLAGS ?= -O2 -std=c11 -Wall -Wextra -Wpedantic
+
+outputs:
+	mkdir -p outputs
+
+mpi-openmp: outputs/mpi-openmp
+
+outputs/mpi-openmp: src/paralelo-mpi-openmp.c | outputs
+	$(MPICC) $(MPI_CFLAGS) -fopenmp $< -o $@
+
+outputs/referencia-sequencial: tests/referencia_sequencial.c src/sequencial.c | outputs
+	$(CC) $(MPI_CFLAGS) $< -o $@
+
+test-mpi-openmp: mpi-openmp outputs/referencia-sequencial compilar
+	python3 tests/test_mpi_openmp.py
+
+test-mpi-openmp-stress: mpi-openmp outputs/referencia-sequencial
+	python3 tests/test_mpi_openmp_stress.py
+
+.PHONY: mpi-openmp test-mpi-openmp test-mpi-openmp-stress
