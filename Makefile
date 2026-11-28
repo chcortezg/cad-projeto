@@ -20,6 +20,12 @@ mpi-openmp: outputs/mpi-openmp
 outputs/mpi-openmp: src/paralelo-mpi-openmp.c | outputs
 	$(MPICC) $(CFLAGS) $(OMPFLAGS) $< -o $@
 
+outputs/referencia-sequencial: tests/referencia_sequencial.c src/sequencial.c | outputs
+	$(CC) $(CFLAGS) $< -o $@
+
+test-mpi-openmp: mpi-openmp outputs/referencia-sequencial datasets/preprocessador
+	python3 tests/test_mpi_openmp.py
+
 preprocess: compilar roadnet livejournal
 
 compilar: datasets/preprocessador
@@ -37,7 +43,7 @@ livejournal: compilar
 orkut: compilar
 	./datasets/preprocessador datasets/com-orkut.ungraph.txt/com-orkut.ungraph.txt datasets/com-orkut.ungraph.csr.bin
 
-.PHONY: all sequencial mpi-openmp preprocess compilar roadnet livejournal orkut \
+.PHONY: all sequencial mpi-openmp test-mpi-openmp preprocess compilar roadnet livejournal orkut \
 	sequencial-roadnet sequencial-livejournal sequencial-livejournal-dir sequencial-orkut
 
 sequencial-roadnet: sequencial
