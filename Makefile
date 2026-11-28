@@ -1,10 +1,11 @@
 .DEFAULT_GOAL := all
 
 CC = gcc
+MPICC ?= mpicc
 CFLAGS ?= -O2 -std=c11 -Wall -Wextra -Wpedantic
 OMPFLAGS ?= -fopenmp
 
-all: sequencial
+all: sequencial mpi-openmp
 
 outputs:
 	mkdir -p outputs
@@ -13,6 +14,11 @@ sequencial: outputs/sequencial
 
 outputs/sequencial: src/sequencial.c | outputs
 	$(CC) $(CFLAGS) $< -o $@
+
+mpi-openmp: outputs/mpi-openmp
+
+outputs/mpi-openmp: src/paralelo-mpi-openmp.c | outputs
+	$(MPICC) $(CFLAGS) $(OMPFLAGS) $< -o $@
 
 preprocess: compilar roadnet livejournal
 
@@ -31,7 +37,7 @@ livejournal: compilar
 orkut: compilar
 	./datasets/preprocessador datasets/com-orkut.ungraph.txt/com-orkut.ungraph.txt datasets/com-orkut.ungraph.csr.bin
 
-.PHONY: all sequencial preprocess compilar roadnet livejournal orkut \
+.PHONY: all sequencial mpi-openmp preprocess compilar roadnet livejournal orkut \
 	sequencial-roadnet sequencial-livejournal sequencial-livejournal-dir sequencial-orkut
 
 sequencial-roadnet: sequencial
