@@ -180,6 +180,35 @@ Os logs ficam em `outputs/testes-npad-ID_DO_JOB.log` e
 `outputs/stress-npad-ID_DO_JOB.log`, alem da saida e do erro do Slurm.
 Ao terminar, ele tambem gera o CSR do exemplo pequeno no diretorio compartilhado.
 
+Para validar sua versao no RoadNet-CA real, usando o preprocessador e a funcao
+sequencial existentes da equipe, primeiro obtenha o arquivo publico do SNAP.
+No NPAD, na raiz do repositorio:
+
+```bash
+mkdir -p datasets/roadNet-CA.txt
+curl --fail --location --retry 3 --output datasets/roadNet-CA.txt/roadNet-CA.txt.gz https://snap.stanford.edu/data/roadNet-CA.txt.gz
+sbatch -p amd-512 scripts/validar-roadnet-mpi-openmp.slurm
+```
+
+Esse script reserva um no, ate 16 cores e 8 GB por ate 20 minutos. Dentro do job,
+confere o gzip, descomprime a entrada, gera o CSR nao dirigido e executa a funcao
+sequencial da equipe para obter o vetor de referencia com origem 0.
+Depois executa, uma configuracao por vez, `1x1`, `1x2`, `2x1`, `2x2`, `2x4`,
+`4x1`, `4x2` e `4x4` (processos x threads por processo), comparando todas as
+distancias com essa referencia. Tambem confere as origens 1 e n-1 com `--validar`.
+
+`tests/comparar_distancias.py` compara os arquivos por leitura sequencial, sem
+carregar dois vetores completos em Python. O CSV de distancias e reutilizado
+entre configuracoes, e cada comparacao aprovada e registrada no log.
+O vetor de referencia, as distancias da ultima configuracao com origem 0 e as
+metricas ficam em `outputs/roadnet-ID_DO_JOB/`.
+
+Essa bateria usa explicitamente os componentes Open MPI 4.1 `ob1/self,vader,tcp`
+como configuracao conhecida para correcao. Em um no, as trocas entre processos
+podem usar memoria compartilhada; o teste nao comprova uso de InfiniBand.
+Os tempos sao registros de execucao, sem aquecimento ou repeticoes para analise
+estatistica. A bateria nao substitui os experimentos de desempenho da equipe.
+
 No NPAD, dentro da copia do repositorio:
 
 ```bash
@@ -255,3 +284,4 @@ cat outputs/mpi-openmp-ID_DO_JOB.csv
 - [Open MPI 5.0: execucao com Slurm](https://docs.open-mpi.org/en/v5.0.x/launching-apps/slurm.html)
 - [Open MPI 4: comunicacao TCP](https://www.open-mpi.org/faq/?category=tcp)
 - [Open MPI 4: InfiniBand e UCX](https://www.open-mpi.org/faq/?category=openfabrics)
+- [Dataset oficial RoadNet-CA, SNAP](https://snap.stanford.edu/data/roadNet-CA.html)
