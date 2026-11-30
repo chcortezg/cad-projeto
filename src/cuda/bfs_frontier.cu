@@ -1,4 +1,5 @@
 // BFS por niveis em GPU (CUDA) com fronteira, grafo em CSR.
+// Uso: ./bfs_frontier grafo.txt [origem=0] [repeticoes=5] [direcionado=0] [csv=resultados.csv]
 // Aceita lista de arestas (SNAP) e Matrix Market (.mtx).
 #include <cstdio>
 #include <cstdlib>
@@ -64,11 +65,22 @@ static void read_graph(const char* path, bool directed, int& n,
     }
 }
 
+// Abre o CSV em modo acrescentar; escreve o cabecalho se o arquivo estiver vazio.
+static FILE* open_csv(const char* path) {
+    FILE* f = fopen(path, "a");
+    if (!f) { perror("abrir csv"); exit(1); }
+    fseek(f, 0, SEEK_END);
+    if (ftell(f) == 0)
+        fprintf(f, "grafo,versao,gpu,origem,repeticao,niveis,alcancados,tempo_bfs_s,tempo_copia_s\n");
+    return f;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) { fprintf(stderr, "uso: %s grafo [origem] [reps] [direcionado]\n", argv[0]); return 1; }
     int source = argc > 2 ? atoi(argv[2]) : 0;
     int reps = argc > 3 ? atoi(argv[3]) : 5;
     bool directed = argc > 4 ? atoi(argv[4]) != 0 : false;
+    const char* csv_path = argc > 5 ? argv[5] : "resultados.csv";
 
     int n;
     std::vector<int> h_rowptr, h_col;
@@ -79,6 +91,7 @@ int main(int argc, char** argv) {
     CK(cudaGetDeviceProperties(&prop, 0));
     printf("GPU: %s | vertices: %d | arestas (CSR): %d\n", prop.name, n, m);
 
+    CK(cudaFree(0));  // inicializa a GPU antes de medir a copia
     int *d_rowptr, *d_col, *d_dist, *d_fa, *d_fb, *d_size;
     CK(cudaMalloc(&d_rowptr, (n + 1) * sizeof(int)));
     CK(cudaMalloc(&d_col, (size_t)m * sizeof(int)));
@@ -99,19 +112,16 @@ int main(int argc, char** argv) {
     printf("copia para GPU: %.3f ms\n", copy_ms);
 
     const int B = 256;
-    float total_ms = 0;
-    int levels = 0, reached = 0;
     std::vector<int> h_dist(n);
 
-    for (int r = 0; r < reps; r++) {
+    // Uma BFS completa; devolve o tempo em ms e o numero de niveis
+    auto run = [&](int& levels) -> float {
         CK(cudaMemset(d_dist, 0xFF, n * sizeof(int)));  // tudo = -1 (nao visitado)
         int zero = 0;
         CK(cudaMemcpy(d_dist + source, &zero, sizeof(int), cudaMemcpyHostToDevice));
         CK(cudaMemcpy(d_fa, &source, sizeof(int), cudaMemcpyHostToDevice));
-
         int *cur = d_fa, *nxt = d_fb;
         int fsize = 1, level = 0;
-
         CK(cudaEventRecord(t0));
         while (fsize > 0) {
             CK(cudaMemset(d_size, 0, sizeof(int)));
@@ -123,15 +133,31 @@ int main(int argc, char** argv) {
         }
         CK(cudaEventRecord(t1)); CK(cudaEventSynchronize(t1));
         float ms; CK(cudaEventElapsedTime(&ms, t0, t1));
-        total_ms += ms;
         levels = level + 1;
-    }
+        return ms;
+    };
+
+    int levels = 0, reached = 0;
+    run(levels);  // aquecimento (nao medido)
 
     CK(cudaMemcpy(h_dist.data(), d_dist, n * sizeof(int), cudaMemcpyDeviceToHost));
     for (int v = 0; v < n; v++) if (h_dist[v] >= 0) reached++;
 
+    const char* nome = strrchr(argv[1], '/');
+    nome = nome ? nome + 1 : argv[1];
+    FILE* csv = open_csv(csv_path);
+    float total_ms = 0;
+    for (int r = 0; r < reps; r++) {
+        float ms = run(levels);
+        total_ms += ms;
+        fprintf(csv, "%s,fronteira,%s,%d,%d,%d,%d,%.6f,%.6f\n", nome, prop.name, source, r + 1,
+                levels, reached, ms / 1000, copy_ms / 1000);
+    }
+    fclose(csv);
+
     printf("BFS (fronteira): %.3f ms (media de %d execucoes) | niveis: %d | alcancados: %d\n",
            total_ms / reps, reps, levels, reached);
+    printf("resultados em: %s\n", csv_path);
 
     cudaFree(d_rowptr); cudaFree(d_col); cudaFree(d_dist);
     cudaFree(d_fa); cudaFree(d_fb); cudaFree(d_size);

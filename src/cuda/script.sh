@@ -1,5 +1,6 @@
 #!/bin/bash
 #SBATCH --job-name=bfs-cuda
+#SBATCH --partition=gpu-4-a100   # troque por gpu-8-h100 ou gpu-4-h200
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
@@ -7,16 +8,15 @@
 #SBATCH --time=00:30:00
 #SBATCH --output=bfs_%j.out
 #SBATCH --error=bfs_%j.err
-# A particiao e escolhida na hora de enviar:
-#   GRAFO=web-Google.txt sbatch -p gpu-4-a100 run_bfs.sh
-#   GRAFO=web-Google.txt sbatch -p gpu-8-h100 run_bfs.sh
-#   GRAFO=web-Google.txt sbatch -p gpu-4-h200 run_bfs.sh
+# Uso: sbatch run_bfs.sh
 
-GRAFO=${GRAFO:-web-Google.txt}
-ORIGEM=${ORIGEM:-0}
-REPS=${REPS:-10}
+GRAFO=web-Google.txt   # arquivo do grafo (na mesma pasta)
+ORIGEM=0
+REPS=10
+DIRECIONADO=0          # 1 = trata o grafo como direcionado
+CSV=resultados.csv
 
-module load cuda
+module load compilers/nvidia/cuda/12.6
 
 echo "Particao: $SLURM_JOB_PARTITION | No: $SLURMD_NODENAME | Grafo: $GRAFO"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
@@ -27,9 +27,9 @@ nvcc -O3 $ARCH bfs.cu -o bfs_$SLURM_JOB_ID
 nvcc -O3 $ARCH bfs_frontier.cu -o bfs_frontier_$SLURM_JOB_ID
 
 echo "=== Versao simples ==="
-./bfs_$SLURM_JOB_ID "$GRAFO" "$ORIGEM" "$REPS"
+./bfs_$SLURM_JOB_ID "$GRAFO" "$ORIGEM" "$REPS" "$DIRECIONADO" "$CSV"
 
 echo "=== Versao com fronteira ==="
-./bfs_frontier_$SLURM_JOB_ID "$GRAFO" "$ORIGEM" "$REPS"
+./bfs_frontier_$SLURM_JOB_ID "$GRAFO" "$ORIGEM" "$REPS" "$DIRECIONADO" "$CSV"
 
 rm -f bfs_$SLURM_JOB_ID bfs_frontier_$SLURM_JOB_ID
