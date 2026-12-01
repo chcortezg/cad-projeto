@@ -40,6 +40,25 @@ simultânea. O tempo BFS é o máximo entre processos e inclui a comunicação.
 Leitura, inicialização das distâncias, coleta final e validação ficam fora dele.
 O tempo das coletivas já faz parte do tempo BFS e inclui espera por outros ranks.
 
+### BFS OpenMP com offloading para GPU
+
+A versão em `src/openmp/bfs_openmp_gpu.c` lê o mesmo CSR binário (`BFSCSR1`).
+Ela expande a fronteira por níveis com `target teams`: uma etapa marca candidatos
+com escrita atômica e outra remove duplicatas e atualiza as distâncias.
+
+```bash
+make openmp-offload
+./outputs/bfs-openmp-gpu outputs/exemplo.csr.bin 0 --validar --distancias outputs/distancias-openmp-gpu.csv
+make test-openmp-offload
+```
+
+O Makefile permite selecionar compilador e flags por `OPENMP_OFFLOAD_CC` e
+`OPENMP_OFFLOAD_FLAGS`. A configuração padrão (`gcc -fopenmp`) é útil para
+testes, mas pode executar no host em vez da GPU. Para medir offloading, use um
+compilador configurado para o dispositivo do NPAD e confirme que a saída informa
+`dispositivo: GPU`; `dispositivo: host (fallback)` indica que a GPU não foi usada.
+As flags específicas devem corresponder ao compilador disponível no cluster.
+
 ### Testes de correção
 
 ```bash
