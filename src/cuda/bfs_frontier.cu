@@ -1,9 +1,10 @@
-// BFS por niveis em GPU (CUDA) com fronteira, grafo em CSR.
-// Uso: ./bfs_frontier grafo.txt [origem=0] [repeticoes=5] [direcionado=0] [csv=resultados.csv]
-// Aceita lista de arestas (SNAP) e Matrix Market (.mtx).
+// BFS por niveis em GPU (CUDA) com fronteira, grafo em CSR binario (.csr.bin).
+// Uso: ./bfs_frontier <grafo.csr.bin> [origem=0] [repeticoes=5] [csv=resultados.csv]
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cstdint>
+#include <climits>
 #include <vector>
 #include <algorithm>
 #include <cuda_runtime.h>
@@ -11,15 +12,25 @@
 #define CK(x) do { cudaError_t e = (x); if (e != cudaSuccess) { \
     fprintf(stderr, "%s:%d %s\n", __FILE__, __LINE__, cudaGetErrorString(e)); exit(1); } } while (0)
 
+struct CabecalhoCSR {
+    char     magic[8];
+    uint32_t versao;
+    uint32_t flags;
+    int64_t  n;
+    int64_t  m;
+};
+static_assert(sizeof(CabecalhoCSR) == 32, "cabecalho CSR deve ter 32 bytes");
+static_assert(sizeof(int) == sizeof(int32_t), "int deve ter 32 bits");
+
 // Um thread por vertice da fronteira (so os do nivel atual).
 // atomicCAS garante que so um thread "ganha" cada vizinho, e atomicAdd reserva a posicao na proxima lista.
-__global__ void bfs_frontier(const int* rowptr, const int* col, int* dist,
+__global__ void bfs_frontier(const int64_t* rowptr, const int* col, int* dist,
                              const int* frontier, int fsize,
                              int* next, int* next_size, int level) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= fsize) return;
     int v = frontier[i];
-    for (int e = rowptr[v]; e < rowptr[v + 1]; e++) {
+    for (int64_t e = rowptr[v]; e < rowptr[v + 1]; e++) {
         int u = col[e];
         if (atomicCAS(&dist[u], -1, level + 1) == -1) {
             int pos = atomicAdd(next_size, 1);
@@ -28,40 +39,46 @@ __global__ void bfs_frontier(const int* rowptr, const int* col, int* dist,
     }
 }
 
-// Le o arquivo e monta o CSR (rowptr: inicio da lista de vizinhos de cada vertice; col: os vizinhos).
-static void read_graph(const char* path, bool directed, int& n,
-                       std::vector<int>& rowptr, std::vector<int>& col) {
-    FILE* f = fopen(path, "r");
+// Le o arquivo CSR binario gerado pelo preprocessador.
+static void read_csr_bin(const char* path, CabecalhoCSR& h,
+                         std::vector<int64_t>& rowptr, std::vector<int>& col) {
+    FILE* f = fopen(path, "rb");
     if (!f) { perror("abrir arquivo"); exit(1); }
-    bool mtx = strstr(path, ".mtx") != nullptr;
-    std::vector<int> src, dst;
-    char line[256];
-    bool header_done = !mtx;  // no .mtx a primeira linha sem comentario e o cabecalho
-    int maxid = -1;
-    while (fgets(line, sizeof line, f)) {
-        if (line[0] == '#' || line[0] == '%') continue;
-        if (!header_done) { header_done = true; continue; }
-        int a, b;
-        if (sscanf(line, "%d %d", &a, &b) != 2) continue;
-        if (mtx) { a--; b--; }  // .mtx comeca em 1
-        src.push_back(a); dst.push_back(b);
-        maxid = std::max(maxid, std::max(a, b));
+    if (fread(&h, sizeof(h), 1, f) != 1 ||
+        memcmp(h.magic, "BFSCSR1", 8) != 0 || h.versao != 1 ||
+        h.flags > 1 || h.n <= 0 || h.n > INT32_MAX || h.m < 0) {
+        fprintf(stderr, "cabecalho CSR invalido: %s\n", path);
+        fclose(f);
+        exit(1);
+    }
+
+    rowptr.resize((size_t)h.n + 1);
+    col.resize((size_t)h.m);
+
+    if (fread(rowptr.data(), sizeof(int64_t), (size_t)h.n + 1, f) != (size_t)h.n + 1 ||
+        (h.m > 0 && fread(col.data(), sizeof(int32_t), (size_t)h.m, f) != (size_t)h.m) ||
+        fgetc(f) != EOF) {
+        fprintf(stderr, "erro ou tamanho inesperado ao ler CSR: %s\n", path);
+        fclose(f);
+        exit(1);
     }
     fclose(f);
-    n = maxid + 1;
-    size_t m = src.size();
 
-    rowptr.assign(n + 1, 0);
-    for (size_t i = 0; i < m; i++) {
-        rowptr[src[i] + 1]++;
-        if (!directed) rowptr[dst[i] + 1]++;
+    if (rowptr[0] != 0 || rowptr[(size_t)h.n] != h.m) {
+        fprintf(stderr, "offsets CSR invalidos: %s\n", path);
+        exit(1);
     }
-    for (int v = 0; v < n; v++) rowptr[v + 1] += rowptr[v];
-    col.resize(rowptr[n]);
-    std::vector<int> pos(rowptr.begin(), rowptr.end() - 1);
-    for (size_t i = 0; i < m; i++) {
-        col[pos[src[i]]++] = dst[i];
-        if (!directed) col[pos[dst[i]]++] = src[i];
+    for (int64_t i = 1; i <= h.n; i++) {
+        if (rowptr[i] < rowptr[i - 1]) {
+            fprintf(stderr, "offsets CSR nao monotonicos: %s\n", path);
+            exit(1);
+        }
+    }
+    for (int64_t i = 0; i < h.m; i++) {
+        if (col[i] < 0 || col[i] >= h.n) {
+            fprintf(stderr, "vizinho fora dos limites no CSR: %s\n", path);
+            exit(1);
+        }
     }
 }
 
@@ -71,33 +88,51 @@ static FILE* open_csv(const char* path) {
     if (!f) { perror("abrir csv"); exit(1); }
     fseek(f, 0, SEEK_END);
     if (ftell(f) == 0)
-        fprintf(f, "grafo,versao,gpu,origem,repeticao,niveis,alcancados,tempo_bfs_s,tempo_copia_s\n");
+        fprintf(f, "grafo,versao,dirigido,n_vertices,m_arcos,gpu,origem,repeticao,niveis,alcancados,tempo_bfs_s,tempo_copia_s\n");
     return f;
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { fprintf(stderr, "uso: %s grafo [origem] [reps] [direcionado]\n", argv[0]); return 1; }
+    if (argc < 2) {
+        fprintf(stderr, "uso: %s <grafo.csr.bin> [origem=0] [repeticoes=5] [csv=resultados.csv]\n", argv[0]);
+        return 1;
+    }
     int source = argc > 2 ? atoi(argv[2]) : 0;
     int reps = argc > 3 ? atoi(argv[3]) : 5;
-    bool directed = argc > 4 ? atoi(argv[4]) != 0 : false;
-    const char* csv_path = argc > 5 ? argv[5] : "resultados.csv";
+    const char* csv_path = argc > 4 ? argv[4] : "resultados.csv";
 
-    int n;
-    std::vector<int> h_rowptr, h_col;
-    read_graph(argv[1], directed, n, h_rowptr, h_col);
-    int m = h_col.size();
+    CabecalhoCSR h;
+    std::vector<int64_t> h_rowptr;
+    std::vector<int> h_col;
+    read_csr_bin(argv[1], h, h_rowptr, h_col);
+
+    int n = (int)h.n;
+    int64_t m = h.m;
+    int directed = !(h.flags & 1);
+    if (source < 0 || source >= n) {
+        fprintf(stderr, "origem %d fora dos limites [0, %d)\n", source, n);
+        return 1;
+    }
+    if (reps <= 0) {
+        fprintf(stderr, "repeticoes deve ser > 0\n");
+        return 1;
+    }
 
     cudaDeviceProp prop;
     CK(cudaGetDeviceProperties(&prop, 0));
-    printf("GPU: %s | vertices: %d | arestas (CSR): %d\n", prop.name, n, m);
+    const char* nome = strrchr(argv[1], '/');
+    nome = nome ? nome + 1 : argv[1];
+    printf("GPU: %s | grafo: %s | dirigido: %d | vertices: %d | arcos (CSR): %lld\n",
+           prop.name, nome, directed, n, (long long)m);
 
     CK(cudaFree(0));  // inicializa a GPU antes de medir a copia
-    int *d_rowptr, *d_col, *d_dist, *d_fa, *d_fb, *d_size;
-    CK(cudaMalloc(&d_rowptr, (n + 1) * sizeof(int)));
-    CK(cudaMalloc(&d_col, (size_t)m * sizeof(int)));
-    CK(cudaMalloc(&d_dist, n * sizeof(int)));
-    CK(cudaMalloc(&d_fa, n * sizeof(int)));  // duas listas: fronteira atual e proxima
-    CK(cudaMalloc(&d_fb, n * sizeof(int)));
+    int64_t *d_rowptr;
+    int *d_col, *d_dist, *d_fa, *d_fb, *d_size;
+    CK(cudaMalloc(&d_rowptr, (size_t)(n + 1) * sizeof(int64_t)));
+    CK(cudaMalloc(&d_col, std::max<size_t>(1, (size_t)m) * sizeof(int)));
+    CK(cudaMalloc(&d_dist, (size_t)n * sizeof(int)));
+    CK(cudaMalloc(&d_fa, (size_t)n * sizeof(int)));  // duas listas: fronteira atual e proxima
+    CK(cudaMalloc(&d_fb, (size_t)n * sizeof(int)));
     CK(cudaMalloc(&d_size, sizeof(int)));
 
     cudaEvent_t t0, t1;
@@ -105,8 +140,10 @@ int main(int argc, char** argv) {
 
     // Tempo de copia do grafo para a GPU
     CK(cudaEventRecord(t0));
-    CK(cudaMemcpy(d_rowptr, h_rowptr.data(), (n + 1) * sizeof(int), cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(d_col, h_col.data(), (size_t)m * sizeof(int), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_rowptr, h_rowptr.data(), (size_t)(n + 1) * sizeof(int64_t), cudaMemcpyHostToDevice));
+    if (m > 0) {
+        CK(cudaMemcpy(d_col, h_col.data(), (size_t)m * sizeof(int), cudaMemcpyHostToDevice));
+    }
     CK(cudaEventRecord(t1)); CK(cudaEventSynchronize(t1));
     float copy_ms; CK(cudaEventElapsedTime(&copy_ms, t0, t1));
     printf("copia para GPU: %.3f ms\n", copy_ms);
@@ -116,7 +153,7 @@ int main(int argc, char** argv) {
 
     // Uma BFS completa; devolve o tempo em ms e o numero de niveis
     auto run = [&](int& levels) -> float {
-        CK(cudaMemset(d_dist, 0xFF, n * sizeof(int)));  // tudo = -1 (nao visitado)
+        CK(cudaMemset(d_dist, 0xFF, (size_t)n * sizeof(int)));  // tudo = -1 (nao visitado)
         int zero = 0;
         CK(cudaMemcpy(d_dist + source, &zero, sizeof(int), cudaMemcpyHostToDevice));
         CK(cudaMemcpy(d_fa, &source, sizeof(int), cudaMemcpyHostToDevice));
@@ -127,6 +164,7 @@ int main(int argc, char** argv) {
             CK(cudaMemset(d_size, 0, sizeof(int)));
             int G = (fsize + B - 1) / B;
             bfs_frontier<<<G, B>>>(d_rowptr, d_col, d_dist, cur, fsize, nxt, d_size, level);
+            CK(cudaGetLastError());
             CK(cudaMemcpy(&fsize, d_size, sizeof(int), cudaMemcpyDeviceToHost));
             std::swap(cur, nxt);
             if (fsize > 0) level++;
@@ -140,17 +178,16 @@ int main(int argc, char** argv) {
     int levels = 0, reached = 0;
     run(levels);  // aquecimento (nao medido)
 
-    CK(cudaMemcpy(h_dist.data(), d_dist, n * sizeof(int), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(h_dist.data(), d_dist, (size_t)n * sizeof(int), cudaMemcpyDeviceToHost));
     for (int v = 0; v < n; v++) if (h_dist[v] >= 0) reached++;
 
-    const char* nome = strrchr(argv[1], '/');
-    nome = nome ? nome + 1 : argv[1];
     FILE* csv = open_csv(csv_path);
     float total_ms = 0;
     for (int r = 0; r < reps; r++) {
         float ms = run(levels);
         total_ms += ms;
-        fprintf(csv, "%s,fronteira,%s,%d,%d,%d,%d,%.6f,%.6f\n", nome, prop.name, source, r + 1,
+        fprintf(csv, "%s,fronteira,%d,%d,%lld,%s,%d,%d,%d,%d,%.6f,%.6f\n",
+                nome, directed, n, (long long)m, prop.name, source, r + 1,
                 levels, reached, ms / 1000, copy_ms / 1000);
     }
     fclose(csv);

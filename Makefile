@@ -1,35 +1,36 @@
-preprocess: compilar roadnet livejournal
+CC ?= gcc
+
+preprocess: compilar roadnet livejournal orkut
 
 compilar:
-	gcc -O2 -fopenmp datasets/preprocessador.c -o datasets/preprocessador
+	$(CC) -O2 -fopenmp datasets/preprocessador.c -o datasets/preprocessador
 
 roadnet: compilar
-	./datasets/preprocessador datasets/roadNet-CA.txt/roadNet-CA.txt datasets/roadNet-CA.csr.bin
+	./datasets/preprocessador datasets/roadNet-CA.txt datasets/roadNet-CA.csr.bin
 
 livejournal: compilar
-	./datasets/preprocessador datasets/soc-LiveJournal1.txt/soc-LiveJournal1.txt datasets/soc-LiveJournal1.csr.bin
-	./datasets/preprocessador datasets/soc-LiveJournal1.txt/soc-LiveJournal1.txt datasets/soc-LiveJournal1-dirigido.csr.bin dirigido
+	./datasets/preprocessador datasets/soc-LiveJournal1.txt datasets/soc-LiveJournal1.csr.bin
+	./datasets/preprocessador datasets/soc-LiveJournal1.txt datasets/soc-LiveJournal1-dirigido.csr.bin dirigido
 
 orkut: compilar
-	./datasets/preprocessador datasets/com-orkut.ungraph.txt/com-orkut.ungraph.txt datasets/com-orkut.ungraph.csr.bin
+	./datasets/preprocessador datasets/com-orkut.ungraph.txt datasets/com-orkut.ungraph.csr.bin
 
-.PHONY: preprocess compilar roadnet livejournal
+sequencial: outputs/sequencial
 
-sequencial-roadnet:
-	gcc -O2 -std=c11 ./src/sequencial.c -o ./outputs/sequencial
-	./outputs/sequencial ../processador-dataset/datasets/roadNet-CA.csr.bin 0
+outputs/sequencial: src/sequencial.c | outputs
+	$(CC) -O2 -std=c11 -Wall -Wextra $< -o $@
 
-sequencial-livejournal:
-	gcc -std=c11 ./src/sequencial.c -o ./outputs/sequencial
-	./outputs/sequencial ../processador-dataset/datasets/soc-LiveJournal1.csr.bin
+sequencial-roadnet: sequencial
+	./outputs/sequencial datasets/roadNet-CA.csr.bin
 
-sequencial-livejournal-dir:
-	gcc -std=c11 ./src/sequencial.c -o ./outputs/sequencial
-	./outputs/sequencial ../processador-dataset/datasets/soc-LiveJournal1.csr.bin
+sequencial-livejournal: sequencial
+	./outputs/sequencial datasets/soc-LiveJournal1.csr.bin
 
-sequencial-orkut:
-	gcc -std=c11 ./src/sequencial.c -o ./outputs/sequencial
-	./outputs/sequencial ../processador-dataset/datasets/com-orkut.ungraph.csr.bin
+sequencial-livejournal-dir: sequencial
+	./outputs/sequencial datasets/soc-LiveJournal1-dirigido.csr.bin
+
+sequencial-orkut: sequencial
+	./outputs/sequencial datasets/com-orkut.ungraph.csr.bin
 
 MPICC ?= mpicc
 MPI_CFLAGS ?= -O2 -std=c11 -Wall -Wextra -Wpedantic
@@ -51,4 +52,4 @@ test-mpi-openmp: mpi-openmp outputs/referencia-sequencial compilar
 test-mpi-openmp-stress: mpi-openmp outputs/referencia-sequencial
 	python3 tests/test_mpi_openmp_stress.py
 
-.PHONY: mpi-openmp test-mpi-openmp test-mpi-openmp-stress
+.PHONY: preprocess compilar roadnet livejournal orkut sequencial sequencial-roadnet sequencial-livejournal sequencial-livejournal-dir sequencial-orkut mpi-openmp test-mpi-openmp test-mpi-openmp-stress

@@ -1,5 +1,7 @@
 /datasets/*/
 /datasets/*.bin
+/datasets/*.txt
+/datasets/*.gz
 /datasets/preprocessador
 /outputs/
 *.csv
