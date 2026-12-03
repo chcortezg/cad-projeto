@@ -17,6 +17,7 @@ GRAFOS=${GRAFOS:-"datasets/roadNet-CA.csr.bin datasets/soc-LiveJournal1.csr.bin 
 ORIGEM=${ORIGEM:-0}
 REPS=${REPS:-10}
 CSV=${CSV:-outputs/resultados_cuda.csv}
+VALIDAR=${VALIDAR:-1}
 JOB_ID=${SLURM_JOB_ID:-local}
 
 module load compilers/nvidia/cuda/12.6
@@ -49,10 +50,15 @@ if (( ${#GRAFOS_VALIDOS[@]} == 0 )); then
     exit 1
 fi
 
+EXTRA_ARGS=()
+if [[ "$VALIDAR" == "1" ]]; then
+    EXTRA_ARGS+=(--validar)
+fi
+
 for grafo in "${GRAFOS_VALIDOS[@]}"; do
     echo "=== Grafo: $grafo ==="
     echo "--- Versao simples ---"
-    "./$BIN_SIMPLES" "$grafo" "$ORIGEM" "$REPS" "$CSV"
+    "./$BIN_SIMPLES" "$grafo" "$ORIGEM" "$REPS" "$CSV" "${EXTRA_ARGS[@]}"
     echo "--- Versao com fronteira ---"
-    "./$BIN_FRONTEIRA" "$grafo" "$ORIGEM" "$REPS" "$CSV"
+    "./$BIN_FRONTEIRA" "$grafo" "$ORIGEM" "$REPS" "$CSV" "${EXTRA_ARGS[@]}"
 done

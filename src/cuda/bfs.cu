@@ -1,11 +1,13 @@
 // BFS por niveis em GPU (CUDA), grafo em CSR binario (.csr.bin).
-// Uso: ./bfs <grafo.csr.bin> [origem=0] [repeticoes=5] [csv=resultados.csv]
+// Uso: ./bfs <grafo.csr.bin> [origem=0] [repeticoes=5] [csv=resultados.csv] [--validar]
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cstdint>
 #include <climits>
+#include <chrono>
 #include <vector>
+#include <queue>
 #include <algorithm>
 #include <cuda_runtime.h>
 
@@ -76,29 +78,95 @@ static void read_csr_bin(const char* path, CabecalhoCSR& h,
     }
 }
 
+static bool validar_sequencial(int n, int source, const std::vector<int64_t>& rowptr,
+                               const std::vector<int>& col, const std::vector<int>& dist) {
+    std::vector<int> ref(n, -1);
+    std::queue<int> q;
+    ref[source] = 0;
+    q.push(source);
+    while (!q.empty()) {
+        int v = q.front();
+        q.pop();
+        for (int64_t e = rowptr[v]; e < rowptr[v + 1]; e++) {
+            int u = col[e];
+            if (ref[u] == -1) {
+                ref[u] = ref[v] + 1;
+                q.push(u);
+            }
+        }
+    }
+    for (int v = 0; v < n; v++) {
+        if (ref[v] != dist[v]) {
+            fprintf(stderr, "validacao falhou no vertice %d: esperado %d, obtido %d\n",
+                    v, ref[v], dist[v]);
+            return false;
+        }
+    }
+    return true;
+}
+
+static void write_csv_quoted(FILE* f, const char* s) {
+    fputc('"', f);
+    for (; *s; s++) {
+        if (*s == '"') fputc('"', f);
+        fputc(*s, f);
+    }
+    fputc('"', f);
+}
+
 // Abre o CSV em modo acrescentar; escreve o cabecalho se o arquivo estiver vazio.
 static FILE* open_csv(const char* path) {
-    FILE* f = fopen(path, "a");
+    const char* header =
+        "versao,grafo,dirigido,n_vertices,m_arcos,gpu,fonte,repeticao,"
+        "alcancados,niveis,tempo_carga_s,tempo_copia_h2d_s,tempo_bfs_s,tempo_copia_d2h_s\n";
+    FILE* f = fopen(path, "a+");
     if (!f) { perror("abrir csv"); exit(1); }
     fseek(f, 0, SEEK_END);
-    if (ftell(f) == 0)
-        fprintf(f, "grafo,versao,dirigido,n_vertices,m_arcos,gpu,origem,repeticao,niveis,alcancados,tempo_bfs_s,tempo_copia_s\n");
+    long sz = ftell(f);
+    if (sz == 0) {
+        fprintf(f, "%s", header);
+    } else {
+        char line[256];
+        fseek(f, 0, SEEK_SET);
+        if (!fgets(line, sizeof line, f) || strcmp(line, header) != 0) {
+            fprintf(stderr, "CSV existente tem cabecalho incompativel: %s\n", path);
+            fclose(f);
+            exit(1);
+        }
+        fseek(f, 0, SEEK_END);
+    }
     return f;
 }
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        fprintf(stderr, "uso: %s <grafo.csr.bin> [origem=0] [repeticoes=5] [csv=resultados.csv]\n", argv[0]);
+        fprintf(stderr, "uso: %s <grafo.csr.bin> [origem=0] [repeticoes=5] [csv=resultados.csv] [--validar]\n", argv[0]);
         return 1;
     }
-    int source = argc > 2 ? atoi(argv[2]) : 0;
-    int reps = argc > 3 ? atoi(argv[3]) : 5;
-    const char* csv_path = argc > 4 ? argv[4] : "resultados.csv";
+
+    bool validar = false;
+    std::vector<const char*> pos;
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--validar") == 0 && !validar) {
+            validar = true;
+        } else if (argv[i][0] != '-' && pos.size() < 3) {
+            pos.push_back(argv[i]);
+        } else {
+            fprintf(stderr, "argumento invalido: %s\n", argv[i]);
+            return 1;
+        }
+    }
+
+    int source = pos.size() > 0 ? atoi(pos[0]) : 0;
+    int reps = pos.size() > 1 ? atoi(pos[1]) : 5;
+    const char* csv_path = pos.size() > 2 ? pos[2] : "resultados.csv";
 
     CabecalhoCSR h;
     std::vector<int64_t> h_rowptr;
     std::vector<int> h_col;
+    auto carga_ini = std::chrono::steady_clock::now();
     read_csr_bin(argv[1], h, h_rowptr, h_col);
+    double carga_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - carga_ini).count();
 
     int n = (int)h.n;
     int64_t m = h.m;
@@ -114,10 +182,8 @@ int main(int argc, char** argv) {
 
     cudaDeviceProp prop;
     CK(cudaGetDeviceProperties(&prop, 0));
-    const char* nome = strrchr(argv[1], '/');
-    nome = nome ? nome + 1 : argv[1];
     printf("GPU: %s | grafo: %s | dirigido: %d | vertices: %d | arcos (CSR): %lld\n",
-           prop.name, nome, directed, n, (long long)m);
+           prop.name, argv[1], directed, n, (long long)m);
 
     CK(cudaFree(0));  // inicializa a GPU antes de medir a copia
     int64_t *d_rowptr;
@@ -130,15 +196,14 @@ int main(int argc, char** argv) {
     cudaEvent_t t0, t1;
     CK(cudaEventCreate(&t0)); CK(cudaEventCreate(&t1));
 
-    // Tempo de copia do grafo para a GPU
+    // Tempo de copia do grafo para a GPU (H2D)
     CK(cudaEventRecord(t0));
     CK(cudaMemcpy(d_rowptr, h_rowptr.data(), (size_t)(n + 1) * sizeof(int64_t), cudaMemcpyHostToDevice));
     if (m > 0) {
         CK(cudaMemcpy(d_col, h_col.data(), (size_t)m * sizeof(int), cudaMemcpyHostToDevice));
     }
     CK(cudaEventRecord(t1)); CK(cudaEventSynchronize(t1));
-    float copy_ms; CK(cudaEventElapsedTime(&copy_ms, t0, t1));
-    printf("copia para GPU: %.3f ms\n", copy_ms);
+    float copy_h2d_ms; CK(cudaEventElapsedTime(&copy_h2d_ms, t0, t1));
 
     const int B = 256, G = (n + B - 1) / B;
     std::vector<int> h_dist(n);
@@ -167,24 +232,51 @@ int main(int argc, char** argv) {
     int levels = 0, reached = 0;
     run(levels);  // aquecimento (nao medido)
 
-    CK(cudaMemcpy(h_dist.data(), d_dist, (size_t)n * sizeof(int), cudaMemcpyDeviceToHost));
-    for (int v = 0; v < n; v++) if (h_dist[v] >= 0) reached++;
-
-    FILE* csv = open_csv(csv_path);
+    std::vector<float> bfs_ms(reps);
     float total_ms = 0;
     for (int r = 0; r < reps; r++) {
-        float ms = run(levels);
-        total_ms += ms;
-        fprintf(csv, "%s,simples,%d,%d,%lld,%s,%d,%d,%d,%d,%.6f,%.6f\n",
-                nome, directed, n, (long long)m, prop.name, source, r + 1,
-                levels, reached, ms / 1000, copy_ms / 1000);
+        bfs_ms[r] = run(levels);
+        total_ms += bfs_ms[r];
+    }
+
+    // Tempo de copia das distancias da GPU para o host (D2H)
+    CK(cudaEventRecord(t0));
+    CK(cudaMemcpy(h_dist.data(), d_dist, (size_t)n * sizeof(int), cudaMemcpyDeviceToHost));
+    CK(cudaEventRecord(t1)); CK(cudaEventSynchronize(t1));
+    float copy_d2h_ms; CK(cudaEventElapsedTime(&copy_d2h_ms, t0, t1));
+
+    for (int v = 0; v < n; v++) if (h_dist[v] >= 0) reached++;
+
+    double media_bfs_s = (total_ms / reps) / 1000.0;
+    double copy_h2d_s = copy_h2d_ms / 1000.0;
+    double copy_d2h_s = copy_d2h_ms / 1000.0;
+
+    printf("carga: %.6f s | copia H2D: %.6f s | BFS (simples): %.6f s (media de %d execucoes) | "
+           "copia D2H: %.6f s | niveis: %d | alcancados: %d\n",
+           carga_s, copy_h2d_s, media_bfs_s, reps, copy_d2h_s, levels, reached);
+
+    if (validar) {
+        if (!validar_sequencial(n, source, h_rowptr, h_col, h_dist)) {
+            cudaFree(d_rowptr); cudaFree(d_col); cudaFree(d_dist); cudaFree(d_changed);
+            return 1;
+        }
+        printf("validacao: OK\n");
+    }
+
+    FILE* csv = open_csv(csv_path);
+    for (int r = 0; r < reps; r++) {
+        fprintf(csv, "cuda-simples,");
+        write_csv_quoted(csv, argv[1]);
+        fprintf(csv, ",%d,%d,%lld,", directed, n, (long long)m);
+        write_csv_quoted(csv, prop.name);
+        fprintf(csv, ",%d,%d,%d,%d,%.6f,%.6f,%.9f,%.6f\n",
+                source, r + 1, reached, levels,
+                carga_s, copy_h2d_s, bfs_ms[r] / 1000.0, copy_d2h_s);
     }
     fclose(csv);
-
-    printf("BFS (simples): %.3f ms (media de %d execucoes) | niveis: %d | alcancados: %d\n",
-           total_ms / reps, reps, levels, reached);
     printf("resultados em: %s\n", csv_path);
 
+    cudaEventDestroy(t0); cudaEventDestroy(t1);
     cudaFree(d_rowptr); cudaFree(d_col); cudaFree(d_dist); cudaFree(d_changed);
     return 0;
 }

@@ -18,7 +18,7 @@ orkut: compilar
 sequencial: outputs/sequencial
 
 outputs/sequencial: src/sequencial.c | outputs
-	$(CC) -O2 -std=c11 -Wall -Wextra $< -o $@
+	$(CC) -O3 -std=c11 -Wall -Wextra $< -o $@
 
 sequencial-roadnet: sequencial
 	./outputs/sequencial datasets/roadNet-CA.csr.bin
@@ -33,7 +33,7 @@ sequencial-orkut: sequencial
 	./outputs/sequencial datasets/com-orkut.ungraph.csr.bin
 
 MPICC ?= mpicc
-MPI_CFLAGS ?= -O2 -std=c11 -Wall -Wextra -Wpedantic
+MPI_CFLAGS ?= -O3 -std=c11 -Wall -Wextra -Wpedantic
 
 outputs:
 	mkdir -p outputs

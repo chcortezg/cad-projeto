@@ -84,8 +84,8 @@ static Grafo ler_grafo(const char *caminho)
 
     if (fread(grafo.offsets, sizeof *grafo.offsets, (size_t)h->n + 1, arquivo) !=
             (size_t)h->n + 1 ||
-        fread(grafo.vizinhos, sizeof *grafo.vizinhos, (size_t)h->m, arquivo) !=
-            (size_t)h->m) {
+        (h->m > 0 && fread(grafo.vizinhos, sizeof *grafo.vizinhos, (size_t)h->m, arquivo) !=
+            (size_t)h->m)) {
         fclose(arquivo);
         falhar("erro ao ler arrays CSR");
     }
@@ -113,18 +113,29 @@ static Grafo ler_grafo(const char *caminho)
     return grafo;
 }
 
-static void verificar_saida_distinta(const char *entrada, const char *saida)
+static void verificar_saida_distinta(const char *referencia, const char *saida,
+                                     const char *mensagem_igual)
 {
-    struct stat estado_entrada;
+    if (!referencia || !saida) {
+        return;
+    }
+    if (strcmp(referencia, saida) == 0) {
+        falhar(mensagem_igual);
+    }
+
+    struct stat estado_ref;
     struct stat estado_saida;
-    if (stat(entrada, &estado_entrada) != 0) {
-        perror(entrada);
+    if (stat(referencia, &estado_ref) != 0) {
+        if (errno == ENOENT) {
+            return;
+        }
+        perror(referencia);
         exit(EXIT_FAILURE);
     }
     if (stat(saida, &estado_saida) == 0) {
-        if (estado_entrada.st_dev == estado_saida.st_dev &&
-            estado_entrada.st_ino == estado_saida.st_ino) {
-            falhar("arquivo de distancias nao pode sobrescrever o grafo");
+        if (estado_ref.st_dev == estado_saida.st_dev &&
+            estado_ref.st_ino == estado_saida.st_ino) {
+            falhar(mensagem_igual);
         }
     } else if (errno != ENOENT) {
         perror(saida);
@@ -132,13 +143,15 @@ static void verificar_saida_distinta(const char *entrada, const char *saida)
     }
 }
 
-static int32_t ler_origem(const char *texto)
+static int32_t ler_inteiro_faixa(const char *texto, long minimo, long maximo,
+                                 const char *rotulo)
 {
     errno = 0;
     char *fim = NULL;
     long valor = strtol(texto, &fim, 10);
-    if (errno || fim == texto || *fim != '\0' || valor < 0 || valor > INT32_MAX) {
-        falhar("origem deve ser um inteiro entre 0 e INT32_MAX");
+    if (errno || fim == texto || *fim != '\0' || valor < minimo || valor > maximo) {
+        fprintf(stderr, "erro: %s invalido: %s\n", rotulo, texto);
+        exit(EXIT_FAILURE);
     }
     return (int32_t)valor;
 }
@@ -203,26 +216,155 @@ static void escrever_distancias(const char *caminho, const int32_t *distancias,
     }
 }
 
+static void escrever_csv(const char *caminho, const char *grafo_path,
+                         const CabecalhoCSR *h, const char *dispositivo,
+                         int32_t origem, int repeticao, int32_t alcancados,
+                         int niveis, double tempo_carga, double tempo_h2d,
+                         double tempo_bfs, double tempo_d2h)
+{
+    FILE *arquivo = fopen(caminho, "a+");
+    if (!arquivo || fseeko(arquivo, 0, SEEK_END) != 0) {
+        if (arquivo) fclose(arquivo);
+        falhar("nao foi possivel abrir o CSV de metricas");
+    }
+
+    off_t tamanho = ftello(arquivo);
+    if (tamanho < 0) {
+        fclose(arquivo);
+        falhar("nao foi possivel consultar o tamanho do CSV");
+    }
+
+    const char *cabecalho =
+        "versao,grafo,dirigido,n_vertices,m_arcos,dispositivo,fonte,repeticao,"
+        "alcancados,niveis,tempo_carga_s,tempo_copia_h2d_s,tempo_bfs_s,tempo_copia_d2h_s\n";
+
+    if (tamanho == 0) {
+        fprintf(arquivo, "%s", cabecalho);
+    } else {
+        char linha[256];
+        if (fseeko(arquivo, 0, SEEK_SET) != 0 || !fgets(linha, sizeof linha, arquivo) ||
+            strcmp(linha, cabecalho) != 0 || fseeko(arquivo, 0, SEEK_END) != 0) {
+            fclose(arquivo);
+            falhar("CSV existente tem cabecalho incompativel");
+        }
+    }
+
+    int dirigido = !(h->flags & 1);
+    fprintf(arquivo, "openmp-gpu,\"");
+    for (const char *s = grafo_path; *s; s++) {
+        if (*s == '"') fputc('"', arquivo);
+        fputc(*s, arquivo);
+    }
+    fprintf(arquivo, "\",%d,%lld,%lld,%s,%d,%d,%d,%d,%.6f,%.6f,%.9f,%.6f\n",
+            dirigido, (long long)h->n, (long long)h->m, dispositivo,
+            origem, repeticao, alcancados, niveis,
+            tempo_carga, tempo_h2d, tempo_bfs, tempo_d2h);
+
+    int erro = ferror(arquivo);
+    if (fclose(arquivo) != 0 || erro) {
+        falhar("erro ao gravar CSV de metricas");
+    }
+}
+
+static double executar_bfs_gpu(int32_t n, int32_t origem,
+                               const int64_t *offsets, const int32_t *vizinhos,
+                               int32_t *distancias, int32_t *fronteira_a,
+                               int32_t *fronteira_b, int32_t *candidatos,
+                               int *niveis_out)
+{
+    #pragma omp target teams distribute parallel for firstprivate(n, origem)
+    for (int32_t v = 0; v < n; v++) {
+        distancias[v] = (v == origem) ? 0 : -1;
+        fronteira_a[v] = (v == origem) ? 1 : 0;
+        fronteira_b[v] = 0;
+        candidatos[v] = 0;
+    }
+
+    int fronteira_a_ativa = 1;
+    int nivel = 0;
+    int32_t descobertos = 1;
+
+    double inicio_bfs = omp_get_wtime();
+    while (descobertos > 0) {
+        #pragma omp target teams distribute parallel for \
+            firstprivate(n, nivel, fronteira_a_ativa)
+        for (int32_t v = 0; v < n; v++) {
+            int ativo = fronteira_a_ativa ? fronteira_a[v] : fronteira_b[v];
+            if (ativo) {
+                for (int64_t e = offsets[v]; e < offsets[v + 1]; e++) {
+                    int32_t u = vizinhos[e];
+                    #pragma omp atomic write
+                    candidatos[u] = 1;
+                }
+            }
+        }
+
+        descobertos = 0;
+        #pragma omp target teams distribute parallel for \
+            firstprivate(n, nivel, fronteira_a_ativa) \
+            reduction(+:descobertos)
+        for (int32_t v = 0; v < n; v++) {
+            if (distancias[v] == -1 && candidatos[v]) {
+                distancias[v] = nivel + 1;
+                if (fronteira_a_ativa) {
+                    fronteira_b[v] = 1;
+                } else {
+                    fronteira_a[v] = 1;
+                }
+                descobertos++;
+            } else if (fronteira_a_ativa) {
+                fronteira_b[v] = 0;
+            } else {
+                fronteira_a[v] = 0;
+            }
+            candidatos[v] = 0;
+        }
+
+        if (descobertos > 0) {
+            nivel++;
+            fronteira_a_ativa = !fronteira_a_ativa;
+        }
+    }
+    double tempo_bfs = omp_get_wtime() - inicio_bfs;
+
+    *niveis_out = nivel + 1;
+    return tempo_bfs;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "uso: %s <grafo.csr.bin> [origem] [--validar] "
-                        "[--distancias arquivo.csv]\n", argv[0]);
+        fprintf(stderr, "uso: %s <grafo.csr.bin> [origem] [--reps N] [--validar] "
+                        "[--distancias arquivo.csv] [--csv metricas.csv] [--exigir-gpu]\n",
+                argv[0]);
         return EXIT_FAILURE;
     }
 
     int32_t origem = 0;
     int origem_informada = 0;
+    int repeticoes = 1;
+    int reps_informadas = 0;
     int validar = 0;
+    int exigir_gpu = 0;
     const char *arquivo_distancias = NULL;
+    const char *arquivo_csv = NULL;
+
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--validar") == 0 && !validar) {
             validar = 1;
+        } else if (strcmp(argv[i], "--exigir-gpu") == 0 && !exigir_gpu) {
+            exigir_gpu = 1;
+        } else if (strcmp(argv[i], "--reps") == 0 && !reps_informadas && i + 1 < argc) {
+            repeticoes = ler_inteiro_faixa(argv[++i], 1, INT_MAX, "reps");
+            reps_informadas = 1;
         } else if (strcmp(argv[i], "--distancias") == 0 &&
                    !arquivo_distancias && i + 1 < argc) {
             arquivo_distancias = argv[++i];
+        } else if (strcmp(argv[i], "--csv") == 0 &&
+                   !arquivo_csv && i + 1 < argc) {
+            arquivo_csv = argv[++i];
         } else if (argv[i][0] != '-' && !origem_informada) {
-            origem = ler_origem(argv[i]);
+            origem = ler_inteiro_faixa(argv[i], 0, INT32_MAX, "origem");
             origem_informada = 1;
         } else {
             fprintf(stderr, "erro: argumento invalido: %s\n", argv[i]);
@@ -230,27 +372,29 @@ int main(int argc, char **argv)
         }
     }
 
+    double inicio_carga = omp_get_wtime();
     Grafo grafo = ler_grafo(argv[1]);
+    double tempo_carga = omp_get_wtime() - inicio_carga;
+
     int32_t n = (int32_t)grafo.cabecalho.n;
     int64_t m = grafo.cabecalho.m;
     if (origem >= n) {
         falhar("origem fora dos limites do grafo");
     }
-    if (arquivo_distancias) {
-        verificar_saida_distinta(argv[1], arquivo_distancias);
-    }
+    verificar_saida_distinta(argv[1], arquivo_distancias,
+                             "arquivo de distancias nao pode sobrescrever o grafo");
+    verificar_saida_distinta(argv[1], arquivo_csv,
+                             "arquivo CSV nao pode sobrescrever o grafo");
+    verificar_saida_distinta(arquivo_distancias, arquivo_csv,
+                             "arquivos de distancias e metricas devem ser distintos");
 
     int32_t *distancias = alocar((size_t)n, sizeof *distancias);
     int32_t *fronteira_a = alocar((size_t)n, sizeof *fronteira_a);
     int32_t *fronteira_b = alocar((size_t)n, sizeof *fronteira_b);
     int32_t *candidatos = alocar((size_t)n, sizeof *candidatos);
+    double *tempos_bfs = alocar((size_t)repeticoes, sizeof *tempos_bfs);
     int64_t *offsets = grafo.offsets;
     int32_t *vizinhos = grafo.vizinhos;
-    for (int32_t v = 0; v < n; v++) {
-        distancias[v] = -1;
-    }
-    distancias[origem] = 0;
-    fronteira_a[origem] = 1;
 
     int dispositivo_inicial = 1;
     #pragma omp target map(from: dispositivo_inicial)
@@ -258,64 +402,45 @@ int main(int argc, char **argv)
         dispositivo_inicial = omp_is_initial_device();
     }
 
-    int fronteira_a_ativa = 1;
-    int nivel = 0;
-    int32_t descobertos = 1;
-    double tempo_bfs;
-    double inicio_total = omp_get_wtime();
-    double inicio_bfs;
+    if (exigir_gpu && dispositivo_inicial) {
+        free(grafo.offsets);
+        free(grafo.vizinhos);
+        free(distancias);
+        free(fronteira_a);
+        free(fronteira_b);
+        free(candidatos);
+        free(tempos_bfs);
+        falhar("OpenMP executando em host (fallback) com --exigir-gpu ativo");
+    }
 
     int64_t quantidade_vizinhos = m ? m : 1;
-    #pragma omp target data map(to: offsets[0:n + 1], \
-                                vizinhos[0:quantidade_vizinhos], \
-                                fronteira_a[0:n], fronteira_b[0:n], \
-                                candidatos[0:n]) \
-                           map(tofrom: distancias[0:n])
-    {
-        inicio_bfs = omp_get_wtime();
-        while (descobertos > 0) {
-            #pragma omp target teams distribute parallel for \
-                firstprivate(n, nivel, fronteira_a_ativa)
-            for (int32_t v = 0; v < n; v++) {
-                int ativo = fronteira_a_ativa ? fronteira_a[v] : fronteira_b[v];
-                if (ativo) {
-                    for (int64_t e = offsets[v]; e < offsets[v + 1]; e++) {
-                        int32_t u = vizinhos[e];
-                        #pragma omp atomic write
-                        candidatos[u] = 1;
-                    }
-                }
-            }
 
-            descobertos = 0;
-            #pragma omp target teams distribute parallel for \
-                firstprivate(n, nivel, fronteira_a_ativa) \
-                reduction(+:descobertos)
-            for (int32_t v = 0; v < n; v++) {
-                if (distancias[v] == -1 && candidatos[v]) {
-                    distancias[v] = nivel + 1;
-                    if (fronteira_a_ativa) {
-                        fronteira_b[v] = 1;
-                    } else {
-                        fronteira_a[v] = 1;
-                    }
-                    descobertos++;
-                } else if (fronteira_a_ativa) {
-                    fronteira_b[v] = 0;
-                } else {
-                    fronteira_a[v] = 0;
-                }
-                candidatos[v] = 0;
-            }
+    double inicio_h2d = omp_get_wtime();
+    #pragma omp target enter data \
+        map(to: offsets[0:n + 1], vizinhos[0:quantidade_vizinhos]) \
+        map(alloc: distancias[0:n], fronteira_a[0:n], fronteira_b[0:n], candidatos[0:n])
+    double tempo_copia_h2d = omp_get_wtime() - inicio_h2d;
 
-            if (descobertos > 0) {
-                nivel++;
-                fronteira_a_ativa = !fronteira_a_ativa;
-            }
-        }
-        tempo_bfs = omp_get_wtime() - inicio_bfs;
+    int niveis = 0;
+    /* Aquecimento (fora das medicoes) */
+    (void)executar_bfs_gpu(n, origem, offsets, vizinhos,
+                           distancias, fronteira_a, fronteira_b, candidatos, &niveis);
+
+    double soma_bfs = 0.0;
+    for (int rep = 0; rep < repeticoes; rep++) {
+        tempos_bfs[rep] = executar_bfs_gpu(n, origem, offsets, vizinhos,
+                                           distancias, fronteira_a, fronteira_b,
+                                           candidatos, &niveis);
+        soma_bfs += tempos_bfs[rep];
     }
-    double tempo_total = omp_get_wtime() - inicio_total;
+
+    double inicio_d2h = omp_get_wtime();
+    #pragma omp target update from(distancias[0:n])
+    double tempo_copia_d2h = omp_get_wtime() - inicio_d2h;
+
+    #pragma omp target exit data \
+        map(delete: offsets[0:n + 1], vizinhos[0:quantidade_vizinhos], \
+                    distancias[0:n], fronteira_a[0:n], fronteira_b[0:n], candidatos[0:n])
 
     int32_t alcancados = 0;
     for (int32_t v = 0; v < n; v++) {
@@ -324,12 +449,19 @@ int main(int argc, char **argv)
         }
     }
 
+    double media_bfs = soma_bfs / repeticoes;
+    double total_gpu = tempo_copia_h2d + media_bfs + tempo_copia_d2h;
+    const char *disp_str = dispositivo_inicial ? "host (fallback)" : "GPU";
+    const char *disp_csv = dispositivo_inicial ? "host-fallback" : "GPU";
+
     printf("OpenMP offloading | dispositivo: %s | vertices: %d | arcos: %" PRId64 "\n",
-           dispositivo_inicial ? "host (fallback)" : "GPU", n, m);
+           disp_str, n, m);
     printf("origem: %d | alcancados: %d de %d | niveis: %d\n",
-           origem, alcancados, n, nivel + 1);
-    printf("BFS: %.6f s | total com transferencias: %.6f s\n",
-           tempo_bfs, tempo_total);
+           origem, alcancados, n, niveis);
+    printf("carga: %.6f s | copia H2D: %.6f s | BFS: %.6f s (media de %d execucoes) | "
+           "copia D2H: %.6f s | total GPU: %.6f s\n",
+           tempo_carga, tempo_copia_h2d, media_bfs, repeticoes,
+           tempo_copia_d2h, total_gpu);
 
     if (validar) {
         if (!validar_sequencial(&grafo, origem, distancias)) {
@@ -340,12 +472,20 @@ int main(int argc, char **argv)
             free(fronteira_a);
             free(fronteira_b);
             free(candidatos);
+            free(tempos_bfs);
             return EXIT_FAILURE;
         }
         printf("validacao: OK\n");
     }
     if (arquivo_distancias) {
         escrever_distancias(arquivo_distancias, distancias, n);
+    }
+    if (arquivo_csv) {
+        for (int rep = 0; rep < repeticoes; rep++) {
+            escrever_csv(arquivo_csv, argv[1], &grafo.cabecalho, disp_csv,
+                         origem, rep + 1, alcancados, niveis,
+                         tempo_carga, tempo_copia_h2d, tempos_bfs[rep], tempo_copia_d2h);
+        }
     }
 
     free(grafo.offsets);
@@ -354,5 +494,6 @@ int main(int argc, char **argv)
     free(fronteira_a);
     free(fronteira_b);
     free(candidatos);
+    free(tempos_bfs);
     return EXIT_SUCCESS;
 }
