@@ -52,4 +52,15 @@ test-mpi-openmp: mpi-openmp outputs/referencia-sequencial compilar
 test-mpi-openmp-stress: mpi-openmp outputs/referencia-sequencial
 	python3 tests/test_mpi_openmp_stress.py
 
-.PHONY: preprocess compilar roadnet livejournal orkut sequencial sequencial-roadnet sequencial-livejournal sequencial-livejournal-dir sequencial-orkut mpi-openmp test-mpi-openmp test-mpi-openmp-stress
+OPENMP_OFFLOAD_CC ?= gcc
+OPENMP_OFFLOAD_FLAGS ?= -O3 -std=c11 -Wall -Wextra -Wpedantic -fopenmp
+
+openmp-offload: outputs/bfs-openmp-gpu
+
+outputs/bfs-openmp-gpu: src/openmp/bfs_openmp_gpu.c | outputs
+	$(OPENMP_OFFLOAD_CC) $(OPENMP_OFFLOAD_FLAGS) $< -o $@
+
+test-openmp-offload: openmp-offload
+	BFS_OPENMP_PROGRAM=./outputs/bfs-openmp-gpu python3 tests/test_openmp_offload.py
+
+.PHONY: preprocess compilar roadnet livejournal orkut sequencial sequencial-roadnet sequencial-livejournal sequencial-livejournal-dir sequencial-orkut mpi-openmp test-mpi-openmp test-mpi-openmp-stress openmp-offload test-openmp-offload
