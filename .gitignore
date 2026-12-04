@@ -5,4 +5,6 @@
 /datasets/preprocessador
 /outputs/
 *.csv
+!/resultados/*.csv
+!/resultados/graficos/*.csv
 __pycache__/
