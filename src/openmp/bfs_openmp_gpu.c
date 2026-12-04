@@ -266,13 +266,16 @@ static void escrever_csv(const char *caminho, const char *grafo_path,
     }
 }
 
-static double executar_bfs_gpu(int32_t n, int32_t origem,
-                               const int64_t *offsets, const int32_t *vizinhos,
-                               int32_t *distancias, int32_t *fronteira_a,
-                               int32_t *fronteira_b, int32_t *candidatos,
-                               int *niveis_out)
+static double executar_bfs_gpu(int32_t n, int64_t quantidade_vizinhos,
+                               int32_t origem, const int64_t *offsets,
+                               const int32_t *vizinhos, int32_t *distancias,
+                               int32_t *fronteira_a, int32_t *fronteira_b,
+                               int32_t *candidatos, int *niveis_out)
 {
-    #pragma omp target teams distribute parallel for firstprivate(n, origem)
+    #pragma omp target teams distribute parallel for \
+        map(alloc: distancias[0:n], fronteira_a[0:n], \
+                   fronteira_b[0:n], candidatos[0:n]) \
+        firstprivate(n, origem)
     for (int32_t v = 0; v < n; v++) {
         distancias[v] = (v == origem) ? 0 : -1;
         fronteira_a[v] = (v == origem) ? 1 : 0;
@@ -287,7 +290,9 @@ static double executar_bfs_gpu(int32_t n, int32_t origem,
     double inicio_bfs = omp_get_wtime();
     while (descobertos > 0) {
         #pragma omp target teams distribute parallel for \
-            firstprivate(n, nivel, fronteira_a_ativa)
+            map(alloc: offsets[0:n + 1], vizinhos[0:quantidade_vizinhos], \
+                       fronteira_a[0:n], fronteira_b[0:n], candidatos[0:n]) \
+            firstprivate(n, fronteira_a_ativa)
         for (int32_t v = 0; v < n; v++) {
             int ativo = fronteira_a_ativa ? fronteira_a[v] : fronteira_b[v];
             if (ativo) {
@@ -301,6 +306,9 @@ static double executar_bfs_gpu(int32_t n, int32_t origem,
 
         descobertos = 0;
         #pragma omp target teams distribute parallel for \
+            map(alloc: distancias[0:n], fronteira_a[0:n], \
+                       fronteira_b[0:n], candidatos[0:n]) \
+            map(tofrom: descobertos) \
             firstprivate(n, nivel, fronteira_a_ativa) \
             reduction(+:descobertos)
         for (int32_t v = 0; v < n; v++) {
@@ -423,12 +431,12 @@ int main(int argc, char **argv)
 
     int niveis = 0;
     /* Aquecimento (fora das medicoes) */
-    (void)executar_bfs_gpu(n, origem, offsets, vizinhos,
+    (void)executar_bfs_gpu(n, quantidade_vizinhos, origem, offsets, vizinhos,
                            distancias, fronteira_a, fronteira_b, candidatos, &niveis);
 
     double soma_bfs = 0.0;
     for (int rep = 0; rep < repeticoes; rep++) {
-        tempos_bfs[rep] = executar_bfs_gpu(n, origem, offsets, vizinhos,
+        tempos_bfs[rep] = executar_bfs_gpu(n, quantidade_vizinhos, origem, offsets, vizinhos,
                                            distancias, fronteira_a, fronteira_b,
                                            candidatos, &niveis);
         soma_bfs += tempos_bfs[rep];

@@ -25,15 +25,17 @@ OPENMP_OFFLOAD_CC=${OPENMP_OFFLOAD_CC:-nvc}
 OPENMP_OFFLOAD_FLAGS=${OPENMP_OFFLOAD_FLAGS:-""}
 if [[ -z "$OPENMP_OFFLOAD_FLAGS" ]]; then
     if [[ "$(basename "$OPENMP_OFFLOAD_CC")" == nvc* ]]; then
-        OPENMP_OFFLOAD_FLAGS="-O3 -mp=gpu"
+        OPENMP_OFFLOAD_FLAGS="-O3 -mp=gpu -Minfo=mp"
     else
         OPENMP_OFFLOAD_FLAGS="-O3 -std=c11 -Wall -Wextra -Wpedantic -fopenmp"
     fi
 fi
 
-# Caso o modulo nao esteja carregado automaticamente, carregue o SDK GPU do NPAD antes de submeter
-# ou descomente a linha correspondente abaixo apos conferir com `module avail`:
-# module load compilers/nvidia/hpc_sdk/24.3
+if ! command -v "$OPENMP_OFFLOAD_CC" >/dev/null 2>&1; then
+    if [[ "$(basename "$OPENMP_OFFLOAD_CC")" == nvc* ]] && type module >/dev/null 2>&1; then
+        module load compilers/nvidia/nvhpc/24.11 || true
+    fi
+fi
 
 if ! command -v "$OPENMP_OFFLOAD_CC" >/dev/null 2>&1; then
     echo "Erro: compilador '$OPENMP_OFFLOAD_CC' nao encontrado no PATH." >&2
