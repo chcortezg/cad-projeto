@@ -274,8 +274,7 @@ static double executar_bfs_gpu(int32_t n, int64_t quantidade_vizinhos,
 {
     #pragma omp target teams distribute parallel for \
         map(alloc: distancias[0:n], fronteira_a[0:n], \
-                   fronteira_b[0:n], candidatos[0:n]) \
-        firstprivate(n, origem)
+                   fronteira_b[0:n], candidatos[0:n])
     for (int32_t v = 0; v < n; v++) {
         distancias[v] = (v == origem) ? 0 : -1;
         fronteira_a[v] = (v == origem) ? 1 : 0;
@@ -291,8 +290,7 @@ static double executar_bfs_gpu(int32_t n, int64_t quantidade_vizinhos,
     while (descobertos > 0) {
         #pragma omp target teams distribute parallel for \
             map(alloc: offsets[0:n + 1], vizinhos[0:quantidade_vizinhos], \
-                       fronteira_a[0:n], fronteira_b[0:n], candidatos[0:n]) \
-            firstprivate(n, fronteira_a_ativa)
+                       fronteira_a[0:n], fronteira_b[0:n], candidatos[0:n])
         for (int32_t v = 0; v < n; v++) {
             int ativo = fronteira_a_ativa ? fronteira_a[v] : fronteira_b[v];
             if (ativo) {
@@ -309,7 +307,6 @@ static double executar_bfs_gpu(int32_t n, int64_t quantidade_vizinhos,
             map(alloc: distancias[0:n], fronteira_a[0:n], \
                        fronteira_b[0:n], candidatos[0:n]) \
             map(tofrom: descobertos) \
-            firstprivate(n, nivel, fronteira_a_ativa) \
             reduction(+:descobertos)
         for (int32_t v = 0; v < n; v++) {
             if (distancias[v] == -1 && candidatos[v]) {
